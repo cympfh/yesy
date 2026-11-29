@@ -28,7 +28,7 @@ enum Command {
     },
     Update,
     Search {
-        #[arg(required = true)]
+        #[arg(required = true, allow_hyphen_values = true)]
         query: Vec<String>,
     },
 }
@@ -100,6 +100,15 @@ mod tests {
     #[test]
     fn requires_a_search_word() {
         assert!(Cli::try_parse_from(["yesy", "search"]).is_err());
+    }
+
+    #[test]
+    fn parses_minus_search_words() {
+        let cli = Cli::try_parse_from(["yesy", "search", "rust", "-test"]).unwrap();
+        let Command::Search { query } = cli.command else {
+            panic!("expected search command");
+        };
+        assert_eq!(query, ["rust", "-test"]);
     }
 
     #[test]

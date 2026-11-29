@@ -105,18 +105,19 @@ impl Database {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchResult>> {
-        let keywords = query.split_whitespace().collect::<Vec<_>>();
-        if keywords.is_empty() {
+        let parsed = parse_query(query);
+        if parsed.include.is_empty() {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 100) as i64;
         let mut results = Vec::new();
-        if keywords.iter().all(|keyword| keyword.chars().count() >= 3) {
-            let fts_query = keywords
-                .iter()
-                .map(|keyword| format!("\"{}\"", keyword.replace('"', "\"\"")))
-                .collect::<Vec<_>>()
-                .join(" AND ");
+        let use_fts = parsed
+            .include
+            .iter()
+            .chain(parsed.exclude.iter())
+            .all(|keyword| keyword.chars().count() >= 3);
+        if use_fts {
+            let fts_query = fts_query(&parsed);
             let mut statement = self.connection.prepare(
                 "SELECT d.path, d.content, d.size, d.created_ns, d.modified_ns
                  FROM documents_fts
@@ -131,7 +132,7 @@ impl Database {
                     snippet: row
                         .get::<_, Option<String>>(1)?
                         .as_deref()
-                        .map(|text| snippet(text, &keywords)),
+                        .map(|text| snippet(text, &parsed.include)),
                     size: row.get(2)?,
                     created_ns: row.get(3)?,
                     modified_ns: row.get(4)?,
@@ -141,18 +142,30 @@ impl Database {
                 results.push(row?);
             }
         } else {
-            let conditions = (1..=keywords.len())
+            let include_len = parsed.include.len();
+            let exclude_len = parsed.exclude.len();
+            let include_conditions = (1..=include_len)
                 .map(|index| {
-                    format!("(path LIKE ?{index} ESCAPE '\\' OR content LIKE ?{index} ESCAPE '\\')")
+                    format!("(path LIKE ?{index} ESCAPE '\\' OR COALESCE(content, '') LIKE ?{index} ESCAPE '\\')")
                 })
                 .collect::<Vec<_>>()
                 .join(" AND ");
+            let exclude_conditions = ((include_len + 1)..=(include_len + exclude_len))
+                .map(|index| {
+                    format!(
+                        " AND NOT (path LIKE ?{index} ESCAPE '\\' OR COALESCE(content, '') LIKE ?{index} ESCAPE '\\')"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("");
             let sql = format!(
-                "SELECT path, content, size, created_ns, modified_ns FROM documents WHERE {conditions} ORDER BY path LIMIT ?{}",
-                keywords.len() + 1
+                "SELECT path, content, size, created_ns, modified_ns FROM documents WHERE {include_conditions}{exclude_conditions} ORDER BY path LIMIT ?{}",
+                include_len + exclude_len + 1
             );
-            let mut values = keywords
+            let mut values = parsed
+                .include
                 .iter()
+                .chain(parsed.exclude.iter())
                 .map(|keyword| Value::Text(format!("%{}%", escape_like(keyword))))
                 .collect::<Vec<_>>();
             values.push(Value::Integer(limit));
@@ -163,7 +176,7 @@ impl Database {
                     snippet: row
                         .get::<_, Option<String>>(1)?
                         .as_deref()
-                        .map(|text| snippet(text, &keywords)),
+                        .map(|text| snippet(text, &parsed.include)),
                     size: row.get(2)?,
                     created_ns: row.get(3)?,
                     modified_ns: row.get(4)?,
@@ -188,6 +201,50 @@ impl Database {
         self.connection.progress_handler(0, None::<fn() -> bool>);
         results
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedQuery<'a> {
+    include: Vec<&'a str>,
+    exclude: Vec<&'a str>,
+}
+
+fn parse_query(query: &str) -> ParsedQuery<'_> {
+    let mut include = Vec::new();
+    let mut exclude = Vec::new();
+    for token in query.split_whitespace() {
+        if let Some(term) = token.strip_prefix('-') {
+            if term.is_empty() {
+                continue;
+            }
+            if term.starts_with('-') {
+                include.push(token);
+            } else {
+                exclude.push(term);
+            }
+        } else {
+            include.push(token);
+        }
+    }
+    ParsedQuery { include, exclude }
+}
+
+fn quote_fts_term(keyword: &str) -> String {
+    format!("\"{}\"", keyword.replace('"', "\"\""))
+}
+
+fn fts_query(parsed: &ParsedQuery<'_>) -> String {
+    let mut query = parsed
+        .include
+        .iter()
+        .map(|keyword| quote_fts_term(keyword))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    for keyword in &parsed.exclude {
+        query.push_str(" NOT ");
+        query.push_str(&quote_fts_term(keyword));
+    }
+    query
 }
 
 fn escape_like(query: &str) -> String {
@@ -308,6 +365,244 @@ mod tests {
         let result = database.search("z rust", 100).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].path, "/tmp/both.txt");
+    }
+
+    #[test]
+    fn parses_minus_search_terms() {
+        assert_eq!(
+            parse_query("foo -bar"),
+            ParsedQuery {
+                include: vec!["foo"],
+                exclude: vec!["bar"],
+            }
+        );
+        assert_eq!(
+            parse_query("foo-bar"),
+            ParsedQuery {
+                include: vec!["foo-bar"],
+                exclude: vec![],
+            }
+        );
+        assert_eq!(
+            parse_query("foo - bar"),
+            ParsedQuery {
+                include: vec!["foo", "bar"],
+                exclude: vec![],
+            }
+        );
+        assert_eq!(
+            parse_query("--flag"),
+            ParsedQuery {
+                include: vec!["--flag"],
+                exclude: vec![],
+            }
+        );
+        assert_eq!(
+            parse_query("-bar"),
+            ParsedQuery {
+                include: vec![],
+                exclude: vec!["bar"],
+            }
+        );
+        assert_eq!(
+            parse_query("-"),
+            ParsedQuery {
+                include: vec![],
+                exclude: vec![],
+            }
+        );
+        assert_eq!(
+            parse_query(" alpha  \u{3000} -beta "),
+            ParsedQuery {
+                include: vec!["alpha"],
+                exclude: vec!["beta"],
+            }
+        );
+    }
+
+    #[test]
+    fn excludes_files_matching_minus_terms() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/both.txt', 'alpha text followed by beta text'),
+                    ('/tmp/alpha.txt', 'alpha text only'),
+                    ('/tmp/beta.txt', 'beta text only');",
+            )
+            .unwrap();
+
+        let result = database.search("alpha -beta", 100).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, "/tmp/alpha.txt");
+        assert!(database.search("-beta", 100).unwrap().is_empty());
+        assert_eq!(database.search("alpha -", 100).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn treats_hyphenated_and_double_dash_terms_as_literals() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/hyphen.txt', 'see foo-bar example'),
+                    ('/tmp/flag.txt', 'enable --flag here'),
+                    ('/tmp/plain.txt', 'foo and bar only');",
+            )
+            .unwrap();
+
+        let hyphen = database.search("foo-bar", 100).unwrap();
+        assert_eq!(hyphen.len(), 1);
+        assert_eq!(hyphen[0].path, "/tmp/hyphen.txt");
+
+        let flag = database.search("--flag", 100).unwrap();
+        assert_eq!(flag.len(), 1);
+        assert_eq!(flag[0].path, "/tmp/flag.txt");
+    }
+
+    #[test]
+    fn excludes_short_minus_terms_with_like_search() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/keep.txt', 'rust program'),
+                    ('/tmp/drop.txt', 'rust z program');",
+            )
+            .unwrap();
+
+        let result = database.search("rust -z", 100).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, "/tmp/keep.txt");
+    }
+
+    #[test]
+    fn excludes_japanese_minus_terms() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/both.txt', '全文検索する'),
+                    ('/tmp/keep.txt', 'ファイルを検索する');",
+            )
+            .unwrap();
+
+        let result = database.search("検索 -全文", 100).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, "/tmp/keep.txt");
+    }
+
+    #[test]
+    fn keeps_null_content_files_when_exclusion_does_not_match() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/keep.dat', NULL),
+                    ('/tmp/binary.dat', NULL),
+                    ('/tmp/検索.dat', NULL),
+                    ('/tmp/drop-z.dat', NULL),
+                    ('/tmp/keep-beta.dat', NULL);",
+            )
+            .unwrap();
+
+        let like = database.search("keep -z", 100).unwrap();
+        assert_eq!(
+            like.iter()
+                .map(|result| result.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/tmp/keep-beta.dat", "/tmp/keep.dat"]
+        );
+
+        let like_short = database.search("bi -beta", 100).unwrap();
+        assert_eq!(
+            like_short
+                .iter()
+                .map(|result| result.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/tmp/binary.dat"]
+        );
+
+        let like_japanese = database.search("検索 -文章", 100).unwrap();
+        assert_eq!(like_japanese.len(), 1);
+        assert_eq!(like_japanese[0].path, "/tmp/検索.dat");
+
+        let fts = database.search("keep -beta", 100).unwrap();
+        assert_eq!(fts.len(), 1);
+        assert_eq!(fts[0].path, "/tmp/keep.dat");
+    }
+
+    #[test]
+    fn excludes_when_the_minus_term_is_only_in_the_path() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/beta-notes.txt', 'alpha text only'),
+                    ('/tmp/notes.txt', 'alpha text only');",
+            )
+            .unwrap();
+
+        let result = database.search("alpha -beta", 100).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, "/tmp/notes.txt");
+    }
+
+    #[test]
+    fn excludes_every_minus_term() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/alpha.txt', 'alpha text only'),
+                    ('/tmp/alpha-beta.txt', 'alpha and beta'),
+                    ('/tmp/alpha-gamma.txt', 'alpha and gamma'),
+                    ('/tmp/all.txt', 'alpha beta gamma');",
+            )
+            .unwrap();
+
+        let result = database.search("alpha -beta -gamma", 100).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, "/tmp/alpha.txt");
+    }
+
+    #[test]
+    fn applies_limit_after_exclusions() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/a1.txt', 'alpha text'),
+                    ('/tmp/a2.txt', 'alpha text'),
+                    ('/tmp/a3.txt', 'alpha text'),
+                    ('/tmp/b1.txt', 'alpha beta'),
+                    ('/tmp/b2.txt', 'alpha beta');",
+            )
+            .unwrap();
+
+        let all = database.search("alpha -beta", 100).unwrap();
+        let mut all_paths = all
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect::<Vec<_>>();
+        all_paths.sort();
+        assert_eq!(all_paths, ["/tmp/a1.txt", "/tmp/a2.txt", "/tmp/a3.txt"]);
+
+        let limited = database.search("alpha -beta", 2).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert!(
+            limited
+                .iter()
+                .all(|result| all_paths.contains(&result.path.as_str()))
+        );
     }
 
     #[test]
