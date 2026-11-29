@@ -146,14 +146,14 @@ impl Database {
             let exclude_len = parsed.exclude.len();
             let include_conditions = (1..=include_len)
                 .map(|index| {
-                    format!("(path LIKE ?{index} ESCAPE '\\' OR content LIKE ?{index} ESCAPE '\\')")
+                    format!("(path LIKE ?{index} ESCAPE '\\' OR COALESCE(content, '') LIKE ?{index} ESCAPE '\\')")
                 })
                 .collect::<Vec<_>>()
                 .join(" AND ");
             let exclude_conditions = ((include_len + 1)..=(include_len + exclude_len))
                 .map(|index| {
                     format!(
-                        " AND NOT (path LIKE ?{index} ESCAPE '\\' OR content LIKE ?{index} ESCAPE '\\')"
+                        " AND NOT (path LIKE ?{index} ESCAPE '\\' OR COALESCE(content, '') LIKE ?{index} ESCAPE '\\')"
                     )
                 })
                 .collect::<Vec<_>>()
@@ -494,6 +494,115 @@ mod tests {
         let result = database.search("検索 -全文", 100).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].path, "/tmp/keep.txt");
+    }
+
+    #[test]
+    fn keeps_null_content_files_when_exclusion_does_not_match() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/keep.dat', NULL),
+                    ('/tmp/binary.dat', NULL),
+                    ('/tmp/検索.dat', NULL),
+                    ('/tmp/drop-z.dat', NULL),
+                    ('/tmp/keep-beta.dat', NULL);",
+            )
+            .unwrap();
+
+        let like = database.search("keep -z", 100).unwrap();
+        assert_eq!(
+            like.iter()
+                .map(|result| result.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/tmp/keep-beta.dat", "/tmp/keep.dat"]
+        );
+
+        let like_short = database.search("bi -beta", 100).unwrap();
+        assert_eq!(
+            like_short
+                .iter()
+                .map(|result| result.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/tmp/binary.dat"]
+        );
+
+        let like_japanese = database.search("検索 -文章", 100).unwrap();
+        assert_eq!(like_japanese.len(), 1);
+        assert_eq!(like_japanese[0].path, "/tmp/検索.dat");
+
+        let fts = database.search("keep -beta", 100).unwrap();
+        assert_eq!(fts.len(), 1);
+        assert_eq!(fts[0].path, "/tmp/keep.dat");
+    }
+
+    #[test]
+    fn excludes_when_the_minus_term_is_only_in_the_path() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/beta-notes.txt', 'alpha text only'),
+                    ('/tmp/notes.txt', 'alpha text only');",
+            )
+            .unwrap();
+
+        let result = database.search("alpha -beta", 100).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, "/tmp/notes.txt");
+    }
+
+    #[test]
+    fn excludes_every_minus_term() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/alpha.txt', 'alpha text only'),
+                    ('/tmp/alpha-beta.txt', 'alpha and beta'),
+                    ('/tmp/alpha-gamma.txt', 'alpha and gamma'),
+                    ('/tmp/all.txt', 'alpha beta gamma');",
+            )
+            .unwrap();
+
+        let result = database.search("alpha -beta -gamma", 100).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, "/tmp/alpha.txt");
+    }
+
+    #[test]
+    fn applies_limit_after_exclusions() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "INSERT INTO documents(path, content) VALUES
+                    ('/tmp/a1.txt', 'alpha text'),
+                    ('/tmp/a2.txt', 'alpha text'),
+                    ('/tmp/a3.txt', 'alpha text'),
+                    ('/tmp/b1.txt', 'alpha beta'),
+                    ('/tmp/b2.txt', 'alpha beta');",
+            )
+            .unwrap();
+
+        let all = database.search("alpha -beta", 100).unwrap();
+        let mut all_paths = all
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect::<Vec<_>>();
+        all_paths.sort();
+        assert_eq!(all_paths, ["/tmp/a1.txt", "/tmp/a2.txt", "/tmp/a3.txt"]);
+
+        let limited = database.search("alpha -beta", 2).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert!(
+            limited
+                .iter()
+                .all(|result| all_paths.contains(&result.path.as_str()))
+        );
     }
 
     #[test]
